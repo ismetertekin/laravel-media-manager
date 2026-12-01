@@ -3,7 +3,9 @@
 namespace Yazilim360\MediaManager;
 
 use Illuminate\Support\Facades\Blade;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\ServiceProvider;
+use Spatie\MediaLibrary\MediaCollections\Models\Media;
 use Yazilim360\MediaManager\Console\DoctorCommand;
 use Yazilim360\MediaManager\Console\RegenerateVariantsCommand;
 use Yazilim360\MediaManager\Console\SyncMediaStoragePathsCommand;
@@ -12,6 +14,7 @@ use Yazilim360\MediaManager\Models\MediaManager;
 use Yazilim360\MediaManager\Support\ImageEditor;
 use Yazilim360\MediaManager\Support\PathGenerator;
 use Yazilim360\MediaManager\Support\VariantGenerator;
+use Yazilim360\MediaManager\Support\VideoPoster;
 use Yazilim360\MediaManager\View\Components\MediaPickerComponent;
 
 class MediaManagerServiceProvider extends ServiceProvider
@@ -29,6 +32,8 @@ class MediaManagerServiceProvider extends ServiceProvider
             ]
         );
         config(['media-library.custom_path_generators' => $generators]);
+
+        $this->removePackageFilesWithMedia();
 
         // ─── Routes ───────────────────────────────────────────────
         $this->loadRoutesFrom(__DIR__.'/../routes/web.php');
@@ -92,6 +97,39 @@ class MediaManagerServiceProvider extends ServiceProvider
             __DIR__.'/../config/media-manager.php',
             'media-manager'
         );
+    }
+
+    /**
+     * Spatie removes the original and its conversions only, and keeps the directory while anything is left in it.
+     * Variants and the video poster are this package's files: without this they stay on the disk (and in the
+     * bucket, billed) after the media is deleted.
+     */
+    protected function removePackageFilesWithMedia(): void
+    {
+        $model = config('media-library.media_model') ?: Media::class;
+
+        $model::deleted(function (Media $media) {
+            if ($media->model_type !== MediaManager::class) {
+                return;
+            }
+
+            // A soft-deleted media keeps its files until it is force deleted.
+            if (method_exists($media, 'isForceDeleting') && ! $media->isForceDeleting()) {
+                return;
+            }
+
+            rescue(function () use ($media) {
+                app(VariantGenerator::class)->deleteFiles($media);
+                app(VideoPoster::class)->deleteFile($media);
+
+                $disk = Storage::disk($media->disk);
+                $directory = rtrim(dirname($media->getPathRelativeToRoot()), '/');
+
+                if ($disk->allFiles($directory) === []) {
+                    $disk->deleteDirectory($directory);
+                }
+            });
+        });
     }
 
     /**

@@ -8,7 +8,6 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 use Yazilim360\MediaManager\Http\Requests\CreateFolderRequest;
@@ -75,17 +74,19 @@ class FolderController extends Controller
         $folder = Folder::findOrFail($request->id);
         $oldRelative = $this->relative($folder);
 
-        DB::transaction(function () use ($folder, $request) {
+        // A failed file move rolls the folder back, so rows and files never disagree. Moving the files is the last
+        // step: nothing that runs after it can roll the rows back while the files already sit at the new path.
+        DB::transaction(function () use ($folder, $request, $oldRelative, $pathSync) {
             $folder->update(['name' => $request->name]);
-        });
-        $folder->refresh();
+            $folder->refresh();
 
-        $this->relocateTree($folder, $oldRelative, $pathSync);
+            // folder_name is denormalised on the media rows of this exact folder.
+            $this->mediaIn([$folder->id])->each(function (Media $item) use ($folder) {
+                $item->setCustomProperty('folder_name', $folder->name);
+                $item->save();
+            });
 
-        // folder_name is denormalised on the media rows of this exact folder.
-        $this->mediaIn([$folder->id])->each(function (Media $item) use ($folder) {
-            $item->setCustomProperty('folder_name', $folder->name);
-            $item->save();
+            $this->relocateTree($folder, $oldRelative, $pathSync);
         });
 
         return response()->json([
@@ -125,12 +126,14 @@ class FolderController extends Controller
 
         $oldRelative = $this->relative($folder);
 
-        $folder->parent_id = $parent?->id;
-        $folder->slug = $this->uniqueSlugIn($folder, $parent?->id);
-        $folder->save();
-        $folder->refresh();
+        DB::transaction(function () use ($folder, $parent, $oldRelative, $pathSync) {
+            $folder->parent_id = $parent?->id;
+            $folder->slug = $this->uniqueSlugIn($folder, $parent?->id);
+            $folder->save();
+            $folder->refresh();
 
-        $this->relocateTree($folder, $oldRelative, $pathSync);
+            $this->relocateTree($folder, $oldRelative, $pathSync);
+        });
 
         return response()->json([
             'message' => 'Folder moved.',
@@ -167,21 +170,25 @@ class FolderController extends Controller
 
         $relative = $this->relative($folder);
 
-        DB::transaction(function () use ($media, $keepMedia, $pathSync, $folder) {
+        if ($keepMedia) {
+            // One transaction per file: files already moved to the root stay valid if a later one fails.
             foreach ($media as $item) {
-                if ($keepMedia) {
+                DB::transaction(function () use ($item, $pathSync) {
                     $oldDir = $pathSync->expectedDirectory($item);
                     $item->forgetCustomProperty('folder_id');
                     $item->forgetCustomProperty('folder_name');
                     $item->save();
                     $pathSync->relocate($item, $oldDir);
-                } else {
-                    $item->delete();
-                }
+                });
             }
+        }
 
-            $folder->delete(); // children cascade
-        });
+        // Each delete removes its row and then its files; a failure stops here with the folder and the rest intact.
+        if (! $keepMedia) {
+            $media->each->delete();
+        }
+
+        $folder->delete(); // children cascade
 
         $disk = Storage::disk($this->disk());
         if ($disk->exists($relative)) {
@@ -207,15 +214,15 @@ class FolderController extends Controller
         }
 
         if ($disk->exists($oldRelative)) {
-            $disk->makeDirectory(dirname($newRelative));
-            $disk->move($oldRelative, $newRelative);
+            $pathSync->moveTree($disk, $oldRelative, $newRelative);
         } else {
             $disk->makeDirectory($newRelative);
         }
 
-        // Safety net for rows that were not on disk where the old layout said.
+        // Safety net for rows that were not on disk where the old layout said. The tree has already moved,
+        // so a failure here is reported instead of rolling the folder back.
         $this->mediaIn($folder->descendantAndSelfIds())
-            ->each(fn (Media $item) => $pathSync->syncDiskPathForMedia($item));
+            ->each(fn (Media $item) => rescue(fn () => $pathSync->syncDiskPathForMedia($item)));
     }
 
     protected function mediaIn(array $folderIds): Collection|\Illuminate\Support\Collection
@@ -228,16 +235,7 @@ class FolderController extends Controller
 
     protected function uniqueSlugIn(Folder $folder, ?int $parentId): string
     {
-        $base = Str::slug($folder->name) ?: 'folder';
-        $slug = $base;
-        $i = 1;
-
-        while (Folder::query()->where('parent_id', $parentId)->where('slug', $slug)->where('id', '!=', $folder->id)->exists()) {
-            $slug = "{$base}-{$i}";
-            $i++;
-        }
-
-        return $slug;
+        return Folder::generateUniqueSlug($folder->name, $parentId, $folder->id);
     }
 
     protected function disk(): string
