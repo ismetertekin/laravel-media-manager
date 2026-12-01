@@ -34,7 +34,8 @@ class VideoPoster
 
         try {
             $ok = (bool) $this->analyzer->withLocalCopy($media, function (string $source) use ($media, $ffmpeg, $second) {
-                $tmp = tempnam(sys_get_temp_dir(), 'mmp_').'.jpg';
+                $base = tempnam(sys_get_temp_dir(), 'mmp_');
+                $tmp = $base.'.jpg';
 
                 try {
                     // A frame past the end of a stream yields no image: fall back to the first frame.
@@ -46,6 +47,7 @@ class VideoPoster
 
                     return false;
                 } finally {
+                    @unlink($base);
                     @unlink($tmp);
                 }
             });
@@ -67,19 +69,59 @@ class VideoPoster
         $file = $media->getCustomProperty('poster');
 
         return $file
-            ? rtrim(dirname($media->getUrl()), '/').'/conversions/'.rawurlencode($file).'?v='.(int) $media->getCustomProperty('poster_at', 0)
+            ? rtrim(dirname(strtok($media->getUrl(), '?')), '/').'/conversions/'.rawurlencode($file).'?v='.(int) $media->getCustomProperty('poster_at', 0)
             : null;
     }
 
     public function delete(Media $media): void
     {
-        if ($file = $media->getCustomProperty('poster')) {
-            Storage::disk($media->disk)->delete($this->directory($media).'/'.$file);
-        }
+        $this->deleteFile($media);
 
         foreach (['poster', 'poster_width', 'poster_height', 'poster_second', 'poster_status', 'poster_source', 'poster_at'] as $key) {
             $media->forgetCustomProperty($key);
         }
+    }
+
+    /** Removes the poster file only (Spatie does not know it, so deleting a media leaves it behind). */
+    public function deleteFile(Media $media): void
+    {
+        if ($file = $media->getCustomProperty('poster')) {
+            Storage::disk($media->disk)->delete($this->directory($media).'/'.$file);
+        }
+    }
+
+    /**
+     * Gives a copied media its own poster file: the copy inherits the poster properties, the file stays with the original.
+     */
+    public function copy(Media $from, Media $to): void
+    {
+        $file = $from->getCustomProperty('poster');
+
+        if (! $file) {
+            return;
+        }
+
+        $source = $this->directory($from).'/'.$file;
+        $name = $this->fileName($to);
+
+        try {
+            if ($from->disk === $to->disk) {
+                Storage::disk($to->disk)->copy($source, $this->directory($to).'/'.$name);
+            } else {
+                Storage::disk($to->disk)->writeStream($this->directory($to).'/'.$name, Storage::disk($from->disk)->readStream($source));
+            }
+
+            $to->setCustomProperty('poster', $name);
+        } catch (Throwable $e) {
+            report($e);
+
+            foreach (['poster', 'poster_width', 'poster_height', 'poster_second', 'poster_source'] as $key) {
+                $to->forgetCustomProperty($key);
+            }
+            $to->setCustomProperty('poster_status', 'failed');
+        }
+
+        $to->save();
     }
 
     /** The frame to use: the configured second, kept inside the clip. */
@@ -136,17 +178,14 @@ class VideoPoster
 
     protected function store(Media $media, string $tmp, ?float $at, string $source = 'ffmpeg'): bool
     {
-        $name = pathinfo($media->file_name, PATHINFO_FILENAME).'-poster.jpg';
-        $stream = fopen($tmp, 'r');
+        $name = $this->fileName($media);
+        $previous = $media->getCustomProperty('poster');
 
-        if ($stream === false) {
-            return false;
-        }
+        // Written before the old one goes, so a failed upload keeps the current poster.
+        StoredFile::put(Storage::disk($media->disk), $this->directory($media).'/'.$name, $tmp, 'image/jpeg');
 
-        $this->delete($media);
-        Storage::disk($media->disk)->put($this->directory($media).'/'.$name, $stream);
-        if (is_resource($stream)) {
-            fclose($stream);
+        if ($previous && $previous !== $name) {
+            $this->deleteFile($media);
         }
 
         [$w, $h] = @getimagesize($tmp) ?: [null, null];
@@ -160,6 +199,11 @@ class VideoPoster
         $media->save();
 
         return true;
+    }
+
+    protected function fileName(Media $media): string
+    {
+        return pathinfo($media->file_name, PATHINFO_FILENAME).'-poster.jpg';
     }
 
     protected function directory(Media $media): string

@@ -3,7 +3,6 @@
 namespace Yazilim360\MediaManager\Support;
 
 use Illuminate\Support\Facades\Storage;
-use RuntimeException;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
 /**
@@ -37,10 +36,11 @@ class VariantGenerator
         $storedCrops = (array) $media->getCustomProperty('crops', []);
         $crops = array_replace($storedCrops, $this->sanitizeCrops($crops));
 
-        $result = $this->analyzer->withLocalCopy($media, function (string $source) use ($media, $specs, $crops, $existing) {
+        [$result, $replaced] = $this->analyzer->withLocalCopy($media, function (string $source) use ($media, $specs, $crops, $existing) {
             $original = $this->editor->load($source);
             $cache = [];
             $variants = $existing;
+            $replaced = [];
 
             foreach ($specs as $spec) {
                 $edit = $crops[$spec->ratioKey] ?? [];
@@ -65,10 +65,11 @@ class VariantGenerator
 
                 $out = $this->editor->cropResize($transformed, $region, $tw, $th);
 
-                $this->removeFile($media, $variants[$spec->name]['file'] ?? null);
-
                 $file = $this->fileName($media, $tw, $th);
                 $this->write($media, $file, $out, $media->mime_type);
+
+                // The old file goes only once the row points at the new one (see below).
+                $replaced[] = $variants[$spec->name]['file'] ?? null;
 
                 $variants[$spec->name] = [
                     'file' => $file,
@@ -78,29 +79,43 @@ class VariantGenerator
                 ];
             }
 
-            return $variants;
+            return [$variants, $replaced];
         });
 
         $media->setCustomProperty('variants', $result);
         $media->setCustomProperty('variants_status', 'ready');
+        $media->setCustomProperty('variants_at', time()); // cache-buster: a re-cropped variant keeps its file name
         $media->setCustomProperty('variant_specs', $this->mergeSpecs((array) $media->getCustomProperty('variant_specs', []), $specs));
         $media->setCustomProperty('crops', $crops);
         $media->save();
+
+        // Two variants of the same size share one file: never remove a file that is still listed.
+        $inUse = array_column($result, 'file');
+        foreach (array_unique(array_filter($replaced)) as $file) {
+            if (! in_array($file, $inUse, true)) {
+                rescue(fn () => $this->removeFile($media, $file));
+            }
+        }
 
         return $media;
     }
 
     public function deleteAll(Media $media): void
     {
+        $this->deleteFiles($media);
+
+        foreach (['variants', 'crops', 'variant_specs', 'variants_status', 'variants_at'] as $key) {
+            $media->forgetCustomProperty($key);
+        }
+        $media->save();
+    }
+
+    /** Removes the variant files only (Spatie does not know them, so deleting a media leaves them behind). */
+    public function deleteFiles(Media $media): void
+    {
         foreach ((array) $media->getCustomProperty('variants', []) as $variant) {
             $this->removeFile($media, $variant['file'] ?? null);
         }
-
-        $media->forgetCustomProperty('variants');
-        $media->forgetCustomProperty('crops');
-        $media->forgetCustomProperty('variant_specs');
-        $media->forgetCustomProperty('variants_status');
-        $media->save();
     }
 
     /** Directory (relative to the disk root) that holds the variant files. */
@@ -111,7 +126,11 @@ class VariantGenerator
 
     public function url(Media $media, string $file): string
     {
-        return rtrim(dirname($media->getUrl()), '/').'/variants/'.rawurlencode($file);
+        $url = rtrim(dirname(strtok($media->getUrl(), '?')), '/').'/variants/'.rawurlencode($file);
+        $version = (int) $media->getCustomProperty('variants_at', 0);
+
+        // A CDN in front of the bucket (R2 custom domain) would otherwise keep serving the previous crop.
+        return $version > 0 ? $url.'?v='.$version : $url;
     }
 
     /** @return array{0:int,1:int} */
@@ -141,14 +160,7 @@ class VariantGenerator
 
         try {
             $this->editor->save($img, $tmp, $mime);
-            $stream = fopen($tmp, 'r');
-            if ($stream === false) {
-                throw new RuntimeException('Could not read generated variant.');
-            }
-            Storage::disk($media->disk)->put($this->directory($media).'/'.$file, $stream);
-            if (is_resource($stream)) {
-                fclose($stream);
-            }
+            StoredFile::put(Storage::disk($media->disk), $this->directory($media).'/'.$file, $tmp, $mime);
         } finally {
             @unlink($tmp);
         }

@@ -37,10 +37,18 @@ class Folder extends Model
         });
     }
 
-    protected static function generateUniqueSlug(string $name, ?int $parentId = null, ?int $excludeId = null): string
+    public static function generateUniqueSlug(string $name, ?int $parentId = null, ?int $excludeId = null): string
     {
         $base = Str::slug($name);
-        $slug = $base !== '' ? $base : 'folder';
+        $base = $base !== '' ? $base : 'folder';
+
+        // Media live in {folder path}/{id}/: a subfolder named "2024" would share the directory of media #2024 in the
+        // same parent, and deleting or moving one would take the other's files along.
+        if (ctype_digit($base)) {
+            $base = 'folder-'.$base;
+        }
+
+        $slug = $base;
         $counter = 1;
 
         while (

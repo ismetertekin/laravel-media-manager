@@ -142,7 +142,9 @@ class MediaController extends Controller
                 $storedAt = now()->subSeconds(2);
 
                 try {
+                    // The temp file is kept so the steps below read it instead of downloading the stored copy again.
                     $media = $owner->addMedia($file)
+                        ->preservingOriginal()
                         ->withCustomProperties($props)
                         ->toMediaCollection($this->collectionFor($mime, (string) $request->input('collection', config('media-manager.collection', 'default'))), $disk);
                 } catch (\Throwable $e) {
@@ -157,23 +159,25 @@ class MediaController extends Controller
                     $warnings[] = ['file' => $file->getClientOriginalName(), 'code' => 'processing_failed'];
                 }
 
-                $analyzer->analyze($media);
+                MediaAnalyzer::usingLocalSource($media, $file->getRealPath(), function () use ($media, $mime, $specs, $crops, $analyzer, $posters, $variants) {
+                    $analyzer->analyze($media);
 
-                if (str_starts_with($mime, 'video/')) {
-                    $posters->generate($media);
-                }
-
-                if ($specs !== [] && ImageEditor::supports($mime)) {
-                    // The upload itself succeeded; a failing variant render must not turn it into an error.
-                    try {
-                        $this->generateVariants($media, $specs, $crops, $variants);
-                    } catch (\Throwable $e) {
-                        report($e);
-                        $media->setCustomProperty('variants_status', 'failed');
-                        $media->setCustomProperty('variant_specs', array_map(fn (VariantSpec $s) => $s->toArray(), $specs));
-                        $media->save();
+                    if (str_starts_with($mime, 'video/')) {
+                        $posters->generate($media);
                     }
-                }
+
+                    if ($specs !== [] && ImageEditor::supports($mime)) {
+                        // The upload itself succeeded; a failing variant render must not turn it into an error.
+                        try {
+                            $this->generateVariants($media, $specs, $crops, $variants);
+                        } catch (\Throwable $e) {
+                            report($e);
+                            $media->setCustomProperty('variants_status', 'failed');
+                            $media->setCustomProperty('variant_specs', array_map(fn (VariantSpec $s) => $s->toArray(), $specs));
+                            $media->save();
+                        }
+                    }
+                });
 
                 $uploaded[] = new MediaResource($media->fresh());
             }
@@ -370,11 +374,11 @@ class MediaController extends Controller
         $folder = $request->folder_id ? Folder::findOrFail($request->folder_id) : null;
         $items = $this->scope()->whereIn('id', $request->ids)->get();
 
-        DB::transaction(function () use ($items, $folder, $pathSync) {
-            foreach ($items as $media) {
-                $this->place($media, $folder, $pathSync);
-            }
-        });
+        // No surrounding transaction: files of the items placed before a failure have already moved, so their rows must
+        // stay committed. Each item is consistent on its own (see place()).
+        foreach ($items as $media) {
+            $this->place($media, $folder, $pathSync);
+        }
 
         return MediaResource::collection($items);
     }
@@ -382,7 +386,7 @@ class MediaController extends Controller
     /**
      * Copy media items to another folder (null = root).
      */
-    public function copy(Request $request, MediaStoragePathSynchronizer $pathSync, VariantGenerator $variants)
+    public function copy(Request $request, MediaStoragePathSynchronizer $pathSync, VariantGenerator $variants, VideoPoster $posters)
     {
         $request->validate([
             'ids' => 'required|array',
@@ -405,7 +409,16 @@ class MediaController extends Controller
             }
             $copy->save();
 
-            $this->place($copy, $folder, $pathSync);
+            try {
+                $this->place($copy, $folder, $pathSync);
+            } catch (\Throwable $e) {
+                // A copy left in the source folder would look like a duplicate the user never asked for.
+                $copy->delete();
+
+                throw $e;
+            }
+
+            $posters->copy($original, $copy);
 
             if ($specs !== [] && ImageEditor::supports($copy->mime_type)) {
                 try {
@@ -435,8 +448,11 @@ class MediaController extends Controller
             $media->forgetCustomProperty('folder_name');
         }
 
-        $media->save();
-        $pathSync->relocate($media, $oldDir);
+        // A failed file move rolls the row back.
+        DB::transaction(function () use ($media, $pathSync, $oldDir) {
+            $media->save();
+            $pathSync->relocate($media, $oldDir);
+        });
     }
 
     protected function applyFolderFilter(Builder $query, Request $request): void

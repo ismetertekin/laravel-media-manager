@@ -3,8 +3,10 @@
 namespace Yazilim360\MediaManager\Console;
 
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Yazilim360\MediaManager\Models\Folder;
 use Yazilim360\MediaManager\Support\Binaries;
 use Yazilim360\MediaManager\Support\UploadLimits;
 
@@ -50,10 +52,22 @@ class DoctorCommand extends Command
         if ($diskName === 'public') {
             $this->check('public/storage link', file_exists(public_path('storage')), 'Run `php artisan storage:link`, otherwise uploaded files return 404.');
         }
+        if (config("filesystems.disks.{$diskName}.driver") === 's3') {
+            $this->checkObjectStorage($diskName);
+        }
 
         $this->section('Database');
         foreach (['media', 'media_folders', 'media_manager_owners'] as $table) {
             $this->check("table {$table}", Schema::hasTable($table), 'Run `php artisan migrate`.');
+        }
+        if (Schema::hasTable('media_folders')) {
+            $numeric = Folder::query()->pluck('slug')->filter(fn ($slug) => ctype_digit((string) $slug));
+            $this->check(
+                'no folder slug made of digits only',
+                $numeric->isEmpty(),
+                'Folders '.$numeric->take(5)->implode(', ').' share their directory with the media of that id (deleting or moving one takes the other\'s files). Rename them in the media manager; new folders get a "folder-" prefix.',
+                warn: true
+            );
         }
 
         $this->section('Video (ffmpeg)');
@@ -110,6 +124,63 @@ class DoctorCommand extends Command
         if (! $warn) {
             $this->problems++;
         }
+    }
+
+    /**
+     * S3 compatible storage (AWS, Cloudflare R2, RustFS, MinIO …): the operations folder moves rely on, public read
+     * through the configured url, and CORS (the browser opens videos with crossorigin=anonymous to grab a poster).
+     */
+    protected function checkObjectStorage(string $diskName): void
+    {
+        $config = (array) config("filesystems.disks.{$diskName}");
+        $this->check(
+            "disk '{$diskName}' has a public url",
+            ! empty($config['url']),
+            'Set the disk\'s `url` (e.g. R2_URL: the bucket\'s custom domain / public address). Without it files get the API endpoint address, which browsers cannot open on R2.'
+        );
+        $this->check(
+            "disk '{$diskName}' throws on errors",
+            (bool) ($config['throw'] ?? false),
+            'Set \'throw\' => true: a failed write or copy then stops the operation instead of passing silently.',
+            warn: true
+        );
+
+        $prefix = trim(config('media-manager.disk_path', 'media-manager'), '/').'/.doctor-'.uniqid();
+        $disk = Storage::disk($diskName);
+        $url = null;
+
+        try {
+            $disk->put("{$prefix}/a/probe.txt", 'ok');
+            $disk->copy("{$prefix}/a/probe.txt", "{$prefix}/b/probe.txt");
+            $listed = $disk->allFiles($prefix);
+            $sameSize = $disk->size("{$prefix}/b/probe.txt") === 2;
+            $url = $disk->url("{$prefix}/b/probe.txt");
+            $ok = count($listed) === 2 && $sameSize;
+        } catch (\Throwable $e) {
+            $ok = false;
+            $this->line('      <fg=gray>'.$e->getMessage().'</>');
+        }
+        $this->check('copy, list and size work (folder rename / move)', $ok, 'The storage rejected an operation the media manager uses to move folders.');
+
+        if ($ok && $url) {
+            try {
+                $origin = rtrim((string) config('app.url'), '/');
+                $response = Http::timeout(10)->withHeaders(['Origin' => $origin])->get($url);
+                $this->check('files open through the public url', $response->successful() && $response->body() === 'ok', "GET {$url} returned HTTP {$response->status()}. Allow public read on the bucket (R2: custom domain or r2.dev access).");
+                $cors = (string) $response->header('Access-Control-Allow-Origin');
+                $this->check("CORS allows {$origin}", $cors === '*' || $cors === $origin, 'Add a CORS rule on the bucket (GET, HEAD for the admin origin): videos are opened with crossorigin=anonymous and do not play or get a browser poster without it.', warn: true);
+            } catch (\Throwable $e) {
+                $this->check('files open through the public url', false, $e->getMessage());
+            }
+        }
+
+        try {
+            $disk->deleteDirectory($prefix);
+            $gone = $disk->allFiles($prefix) === [];
+        } catch (\Throwable $e) {
+            $gone = false;
+        }
+        $this->check('deleting a directory removes its files', $gone, "Remove {$prefix} by hand; deleting folders would leave files behind.");
     }
 
     protected function checkDisk(string $diskName): void

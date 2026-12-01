@@ -248,7 +248,7 @@ Override anything for another theme:
 | `route_prefix` | `media-manager` | URL prefix of page + API |
 | `route_middleware` | `web,auth` | Middleware for every route (`MEDIA_MANAGER_MIDDLEWARE`, comma separated) |
 | `authorize` | `null` | Optional Gate ability required on every request (`MEDIA_MANAGER_GATE`) |
-| `disk`, `disk_path` | `public`, `media-manager` | Any Laravel filesystem disk (S3 works) |
+| `disk`, `disk_path` | `public`, `media-manager` | Any Laravel filesystem disk; S3 compatible storage below |
 | `max_upload` | `51200` (KB) | Upload limit; synced to Spatie's `max_file_size` |
 | `allowed_types` | images, mp4/webm/mov, pdf, zip, txt | MIME whitelist |
 | `allow_svg` | `false` | SVG can carry scripts; if enabled only "clean" SVGs are accepted |
@@ -262,6 +262,30 @@ Override anything for another theme:
 | `default_theme`, `default_view`, `sidebar`, `per_page`, `allowed_locales` | `auto`, `grid`, `false`, `30`, `en,tr` | UI defaults |
 
 PHP limits must exceed `max_upload`: `upload_max_filesize` and `post_max_size`.
+
+### Object storage (S3, Cloudflare R2, MinIO, RustFS)
+
+Point `disk` at an `s3` driver disk. Object storage has no directories, so renaming or moving a folder copies every file
+under it, checks the copy's size and removes the source only when all copies are in place; if one copy fails the copies
+made so far are removed, the source is untouched and the folder change is rolled back. The time this takes grows with the
+number of files in the folder.
+
+The disk needs:
+
+- `url`: the public address of the bucket (R2: its custom domain or r2.dev address). Without it files get the API
+  endpoint address, which browsers cannot open on R2.
+- public read on the bucket (bucket policy, or R2 public access). Files are written without an ACL.
+- `'throw' => true`, so a failed write or copy stops the operation instead of passing silently.
+- R2 only: `'retain_visibility' => false` (R2 has no object ACLs, a copy must not try to read one). Behind some S3
+  compatible servers also `'request_checksum_calculation' => 'when_required'` and
+  `'response_checksum_validation' => 'when_required'`.
+- a CORS rule allowing `GET` and `HEAD` from the admin origin. Videos on another origin are opened with
+  `crossorigin="anonymous"`: without CORS they do not play and the browser cannot grab a poster frame.
+
+Variant and poster files are written with the same `Content-Type` and `Cache-Control` as Spatie's originals
+(`media-library.remote.extra_headers`) and their URLs carry `?v=`, so a CDN in front of the bucket never serves an old crop.
+
+`php artisan media-manager:doctor` checks all of the above against the configured disk.
 
 ### Refuse to delete media that is in use
 
@@ -352,6 +376,16 @@ php artisan media-manager:video-posters --force --second=2.3
 ```
 
 ## Changelog
+
+**2.1.0** – S3 / Cloudflare R2 support for folder operations. Renaming or moving a folder on object storage copied
+nothing (one `move` of a directory) and the links broke; files are now copied, verified and only then removed, and a
+failure rolls the folder back. Moving several files no longer rolls back the rows of files that had already moved; a copy
+that cannot be placed is removed; copied videos get their own poster file. Deleting a media item also removes its variant
+and poster files (Spatie leaves them behind). Folder slugs made only of digits get a `folder-` prefix: they shared the
+directory of the media with that id. Remote originals are streamed to a temp file instead of being read into memory, and
+right after an upload the analysis, poster and variants read the uploaded file instead of downloading it again. Variants
+are written before the old file is removed; variant URLs carry `?v=`. `media-manager:doctor` checks object storage (url,
+copy / list / delete, public read, CORS) and warns about digit-only folder slugs.
 
 **2.0.5** – crop on select: `open({ variants, cropOnSelect: true })` sends picked images without the requested sizes through the crop editor (Skip still generates a centred crop) and `onSelect` returns them with `variants.*.url` filled; recommended size in the footer and a **Small** badge on images below it.
 
